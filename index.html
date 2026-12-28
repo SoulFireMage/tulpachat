@@ -17,12 +17,16 @@
     <input id="storyTitle" class="story-title" aria-label="Story title" maxlength="120" spellcheck="false">
     <div class="top-actions">
       <select id="themeSelect" aria-label="Theme"></select>
-      <button id="cloudBtn" class="btn cloud-btn" type="button" data-status="off">☁ <span class="lbl" id="cloudLbl">Sign in</span></button>
+      <button id="cloudBtn" class="btn cloud-btn hosted-only" type="button" data-status="off">☁ <span class="lbl" id="cloudLbl">Sign in</span></button>
+      <button id="changesBtn" class="btn local-only" type="button" title="What models have said and changed">🕘 <span class="lbl">Model activity</span></button>
       <button id="captureBtn" class="btn" type="button" title="Screenshot mode">📸 <span class="lbl">Capture</span></button>
       <button id="exportBtn" class="btn" type="button" title="Export this story">⬇ <span class="lbl">Export</span></button>
       <button id="settingsBtn" class="icon-btn" type="button" aria-label="Settings" title="Settings">⚙</button>
     </div>
   </header>
+
+  <div class="local-banner" id="localBanner" role="alert" hidden></div>
+  <div class="local-banner" id="rejectedBar" role="alert" hidden>Some earlier changes couldn’t be saved to your conversations. <button type="button" class="btn" id="rejectedSave">Download them</button></div>
 
   <div class="capture-bar" id="captureBar" hidden>
     <span class="capture-info" id="captureInfo">Tap messages to pick them. None picked = whole story.</span>
@@ -66,6 +70,7 @@
         <div class="stream-inner" id="streamInner"></div>
       </div>
       <footer class="composer">
+        <div class="guest-bar" id="guestBar"></div>
         <div class="speaker-bar" id="speakerBar" hidden></div>
         <div class="composer-row">
           <textarea id="input" rows="1" placeholder="Type with someone's brackets, e.g. k:hello" aria-label="Message"></textarea>
@@ -127,10 +132,45 @@
   </div>
 </dialog>
 
+<dialog id="guestDialog" class="dialog">
+  <form method="dialog" id="guestForm">
+    <h2>Add a model</h2>
+    <p class="muted small">It joins as itself, and reads this conversation when it’s asked to speak.</p>
+    <label class="row">Where from <select name="source" class="field"></select></label>
+    <label class="row">Provider <select name="provider" class="field"></select></label>
+    <label class="row">Family <select name="family" class="field"></select></label>
+    <label class="row">Model <select name="model" class="field"></select></label>
+    <label class="row" id="guestOther" hidden>Model id <input name="other" class="field mono" maxlength="150" spellcheck="false"></label>
+    <label class="row">The name it goes by <input name="name" class="field" maxlength="60"></label>
+    <label class="check"><input type="checkbox" name="auto"> Answers when someone speaks, without being asked</label>
+    <p class="small auth-msg" id="guestMsg" role="alert"></p>
+    <fieldset class="local-only">
+      <legend>Or invite one from outside</legend>
+      <p class="muted small">Copy an invitation and paste it into Claude, Codex, Antigravity or any other agent on this PC. What it says appears here as it says it.</p>
+      <div class="row inline"><button type="button" class="btn" id="inviteBtn">Copy invitation</button></div>
+    </fieldset>
+    <p class="muted small hosted-only">Using a subscription, Hermes or LM Studio needs the version that runs on your PC.</p>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="guestCancel">Cancel</button>
+      <button type="submit" class="btn primary">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="changesDialog" class="dialog wide">
+  <h2>Model activity</h2>
+  <div id="changesList" class="changes"></div>
+  <div class="dialog-actions">
+    <span class="spacer"></span>
+    <button type="button" class="btn" id="changesClose">Close</button>
+  </div>
+</dialog>
+
 <dialog id="settingsDialog" class="dialog">
   <form method="dialog" id="settingsForm">
     <h2>Settings</h2>
-    <fieldset id="accountBox">
+    <fieldset id="accountBox" class="hosted-only">
       <legend>Account</legend>
       <div id="accountOut">
         <p class="muted small">Optional. Sign in to keep your cast, stories and settings in step between your phone and PC. Without an account everything stays in this browser only.</p>
@@ -205,13 +245,26 @@
       <label class="check"><input type="checkbox" name="autoLatch"> Latch mode: keep speaking as whoever last used their brackets</label>
     </fieldset>
     <fieldset>
+      <legend>Models</legend>
+      <label class="row">How many times models may speak in a row <small>(then they wait for one of you)</small> <input name="modelTurnLimit" type="number" min="1" max="50" class="field small"></label>
+      <div class="local-only">
+        <label class="check"><input type="checkbox" name="modelsMayWait"> Models from outside may stay and wait for replies</label>
+        <label class="check"><input type="checkbox" name="modelsMayStart"> Models from outside may start new conversations</label>
+      </div>
+      <label class="row">OpenRouter API key <input id="key-openrouter" type="password" class="field mono" autocomplete="off" spellcheck="false"></label>
+      <label class="row">OpenAI API key <input id="key-openai" type="password" class="field mono" autocomplete="off" spellcheck="false"></label>
+      <label class="row">Anthropic API key <input id="key-anthropic" type="password" class="field mono" autocomplete="off" spellcheck="false"></label>
+      <p class="muted small">Keys are only needed for models added by API. They stay in this browser and go only to that provider, never into backups, exports or your account. The provider also receives the conversation when a model is asked to speak.</p>
+    </fieldset>
+    <fieldset>
       <legend>Images</legend>
       <label class="check"><input type="checkbox" name="imageProxy"> Fetch avatars through wsrv.nl for PNGs and web-page exports</label>
       <p class="muted small">Tupperbox's image host blocks other sites from copying avatars into an image, so without this they show as initials. Only the avatar links are sent, and only when you capture or export.</p>
     </fieldset>
     <fieldset>
       <legend>Your data</legend>
-      <p class="muted small">Everything lives in this browser only. Download a backup to move it or keep it safe.</p>
+      <p class="muted small local-only">Everything lives in a file on this PC, looked after by the local server. Download a backup to move it.</p>
+      <p class="muted small hosted-only">Everything lives in this browser only. Download a backup to move it or keep it safe.</p>
       <div class="row inline">
         <button type="button" class="btn" id="backupBtn">Download backup</button>
         <button type="button" class="btn" id="restoreBtn">Restore backup…</button>

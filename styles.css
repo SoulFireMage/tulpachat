@@ -393,3 +393,26 @@ body.export[data-capture] .stream-inner { max-width: none; }
   .composer { padding: 0 10px 8px; }
   .hint { display: none; }
 }
+
+/* Local mode ------------------------------------------------------------- */
+html.local .hosted-only, html:not(.local) .local-only { display: none !important; }
+.local-banner { padding: 8px 14px; background: var(--danger); color: #fff; font-size: 13px; }
+.list-head { margin: 12px 8px 4px; font-size: 11px; font-weight: 700; color: var(--text-muted); }
+.via { font-size: 11px; color: var(--text-muted); margin-left: 6px; align-self: flex-end; }
+[data-layout="rows"] .via, [data-layout="prose"] .via { display: block; margin-left: 0; }
+html.capture .via { display: none; }
+.changes { max-height: 60vh; overflow-y: auto; }
+.change { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.change-head { display: flex; align-items: center; gap: 6px; }
+.change-head .spacer { text-align: right; }
+.change-was, .change-now { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow-y: auto; }
+.change-was { color: var(--text-muted); text-decoration: line-through; }
+
+/* Models ----------------------------------------------------------------- */
+.guest-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.guest-ask { background: none; border: 0; padding: 2px 4px; font: inherit; color: inherit; cursor: pointer; }
+.guest-ask:disabled { cursor: default; }
+.guest .icon-btn.on { color: var(--accent); }
+.guest.writing { outline: 1px solid var(--accent); }
+.model-badge { font-size: 10px; line-height: 1; padding: 2px 4px; margin-left: 4px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-muted); }
+html.capture .model-badge { display: none; }

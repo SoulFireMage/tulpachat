@@ -1,0 +1,15 @@
+{
+  "name": "tulpachat-local",
+  "private": true,
+  "type": "module",
+  "description": "Lets models on this PC join Tulpa Chat conversations as themselves.",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.mjs", "test": "node --test" },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0"
+  }
+}

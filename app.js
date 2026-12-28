@@ -1,6 +1,7 @@
 /* Tulpa Chat — a local, browser-only stand-in for proxied Discord chat.
    No build step, no framework. State is one plain object saved to
-   localStorage; everything on screen is re-rendered from it. */
+   localStorage (or, in local mode, by local/server.mjs); everything on
+   screen is re-rendered from it. */
 'use strict';
 (() => {
 
@@ -20,6 +21,7 @@ const CAPTURE_WIDTHS = [360, 480, 640, 800];
 const WRITER = '__writer';
 const PALETTE = ['#f47b67', '#f8a532', '#e9c46a', '#48b784', '#45b5c4', '#5e9cf0', '#8f7cf0', '#d47bd8', '#f06595', '#9aa5b1'];
 const HTML2CANVAS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+const HTML2CANVAS_SRI = 'sha512-BNaRQnYJYiPSqHHDb58B0yaPfCu+Wgds8Gp/gU33kqBtgNS4tSPHuGibyoeqMV/TJlSKda6FXzoEyYGjTe+vXA==';
 
 // ---------------------------------------------------------------------------
 // Storage. Phase 2 (accounts / cloud sync) slots in as another object with
@@ -54,6 +56,7 @@ function defaultSettings() {
     theme: 'discord-dark', writerName: 'Writer', writerAvatar: '', writerSide: 'right',
     showTimestamps: true, showTags: true, colorNames: true, groupMessages: true,
     autoLatch: false, imageProxy: true, captureWidth: 480, enterKey: 'auto',
+    modelsMayWait: true, modelsMayStart: false, modelTurnLimit: 6,
   };
 }
 function normaliseState(raw) {
@@ -99,6 +102,7 @@ function persist() {
 function flush() {
   clearTimeout(saveTimer);
   saveTimer = 0;
+  if (local.on) { localRemember(); localSync(); return; }
   if (!store.save(state)) toast('Could not save — browser storage is full or blocked. Download a backup from Settings.');
   scheduleCloudSync();
 }
@@ -195,9 +199,9 @@ function fileToAvatar(file, size = 128) {
     img.src = url;
   });
 }
-function loadScript(src) {
+function loadScript(src, integrity) {
   return new Promise((resolve, reject) => {
-    const s = h('script', { src, crossorigin: 'anonymous' });
+    const s = h('script', { src, crossorigin: 'anonymous', ...(integrity ? { integrity } : {}) });
     s.onload = resolve;
     s.onerror = () => reject(new Error('Could not load ' + src));
     document.head.append(s);
@@ -264,7 +268,7 @@ function tagFor(t) {
 function tupperInfo(t) {
   const name = (t.nick || t.name || 'Unnamed') + (tagFor(t) ? ' ' + tagFor(t) : '');
   const color = safeColor(t.color) || hashColor(t.name);
-  return { key: t.id, name, short: t.nick || t.name, avatar: t.avatarUpload || t.avatar || '', color, side: t.side === 'right' ? 'right' : 'left', isWriter: false };
+  return { key: t.id, name, short: t.nick || t.name, avatar: t.avatarUpload || t.avatar || '', color, side: t.side === 'right' ? 'right' : 'left', isWriter: false, isModel: isModel(t) };
 }
 function writerInfo() {
   const s = state.settings;
@@ -276,8 +280,10 @@ function speakerInfo(msg) {
   if (t) return tupperInfo(t);
   // Speaker was deleted: keep their words under the name we saved with them.
   const name = msg.speakerName || 'Unknown';
-  return { key: 'gone:' + msg.speaker, name, avatar: '', color: hashColor(name), side: 'left', isWriter: false };
+  return { key: 'gone:' + msg.speaker, name, avatar: '', color: hashColor(name), side: 'left', isWriter: false, isModel: !!msg.owner };
 }
+// Participants made by a model speak only for that model, never for you.
+const isModel = t => !!t.owner;
 const byName = (a, b) => (a.nick || a.name).localeCompare(b.nick || b.name, undefined, { sensitivity: 'base' });
 
 function bracketsLabel(t) {
@@ -288,6 +294,7 @@ function bracketsLabel(t) {
 function matchProxy(text) {
   let best = null;
   for (const t of state.cast) {
+    if (isModel(t)) continue;
     for (const [pre, suf] of t.brackets) {
       if (!pre && !suf) continue;
       if (text.length < pre.length + suf.length) continue;
@@ -366,23 +373,29 @@ function parseCastExport(data) {
 // avatar, colour, bubble side) unless the export brings its own colour.
 function mergeCast(parsed) {
   let added = 0, updated = 0;
+  const ids = new Map(); // incoming id -> id here
   for (const g of parsed.groups) {
     const existing = state.groups.find(x => x.id === g.id);
     if (existing) Object.assign(existing, g); else state.groups.push(g);
   }
-  for (const c of parsed.cast) {
-    const t = state.cast.find(x => c.src && x.src === c.src) || state.cast.find(x => !x.src && x.name === c.name);
+  for (const { id: theirs, ...c } of parsed.cast) {
+    // People never turn into models, or models into people, whatever a file says.
+    const alike = state.cast.filter(x => (x.owner || '') === (c.owner || ''));
+    const t = alike.find(x => c.src && x.src === c.src) || alike.find(x => !x.src && x.name === c.name);
     if (t) {
       const keepColor = t.color;
       Object.assign(t, c, { updated: Date.now() });
       if (!c.color) t.color = keepColor || '';
+      if (theirs) ids.set(theirs, t.id);
       updated++;
     } else {
-      state.cast.push({ id: uid(), color: '', side: 'left', avatarUpload: '', ...c, updated: Date.now() });
+      const id = uid();
+      state.cast.push({ color: '', side: 'left', avatarUpload: '', ...c, id, updated: Date.now() });
+      if (theirs) ids.set(theirs, id);
       added++;
     }
   }
-  return { added, updated };
+  return { added, updated, ids };
 }
 
 async function importFile(file) {
@@ -392,8 +405,13 @@ async function importFile(file) {
     return;
   }
   if (data && data.app === 'tulpachat' && data.kind === 'backup') {
-    if (!confirm('Restore this backup? It replaces everything currently in this browser.')) return;
-    state = normaliseState(data.state);
+    if (!confirm('Restore this backup? It replaces everything currently ' + (local.on ? 'here. The local server keeps a copy of what was there.' : 'in this browser.'))) return;
+    stopTalk();
+    if (local.on) {
+      try { await localReplace(normaliseState(data.state)); } catch (err) { toast(`Couldn’t restore: ${err.status ? err.message : 'the local server isn’t running.'}`); return; }
+    } else {
+      state = normaliseState(data.state);
+    }
     resetUi();
     flush();
     renderAll();
@@ -401,15 +419,11 @@ async function importFile(file) {
     return;
   }
   if (data && data.app === 'tulpachat' && data.kind === 'story') {
-    const { added } = mergeCast({ groups: data.groups || [], cast: (data.cast || []).map(c => ({ ...c, brackets: bracketPairs(c.brackets) })) });
-    // Speaker ids inside the story refer to the sender's cast; remap by source/name.
-    const idMap = new Map();
-    for (const c of data.cast || []) {
-      const t = state.cast.find(x => (c.src && x.src === c.src) || x.name === c.name);
-      if (t) idMap.set(c.id, t.id);
-    }
+    const { added, ids } = mergeCast({ groups: data.groups || [], cast: (data.cast || []).map(c => ({ ...c, brackets: bracketPairs(c.brackets) })) });
+    // Speaker ids inside the story refer to the sender's cast. One that isn't in
+    // the file must not land on whoever happens to have that id here.
     const st = newStory(String(data.story.title || 'Imported story'));
-    st.messages = (data.story.messages || []).map(m => ({ ...m, id: uid(), speaker: m.speaker ? idMap.get(m.speaker) || m.speaker : null }));
+    st.messages = (data.story.messages || []).map(m => ({ ...m, id: uid(), speaker: m.speaker ? ids.get(m.speaker) || 'gone' + uid() : null }));
     state.stories.unshift(st);
     state.activeStoryId = st.id;
     resetUi();
@@ -445,6 +459,7 @@ function buildGroup(info, firstMsg) {
   const s = state.settings;
   const meta = h('div', { class: 'meta' },
     h('span', { class: 'name', text: info.name }),
+    info.isModel && h('span', { class: 'model-badge', text: 'model' }),
     s.showTimestamps && h('time', { text: fmtTime(firstMsg.ts) }));
   const body = h('div', { class: 'body' }, meta);
   const cls = ['group', info.side === 'right' && 'right', info.isWriter && 'writer'].filter(Boolean).join(' ');
@@ -460,6 +475,8 @@ function buildMsg(m, interactive) {
   }
   el.append(h('div', { class: 'content', html: renderMarkdown(m.text) }));
   if (interactive) {
+    const who = tupperById(m.speaker);
+    if (m.by && (!who || (isModel(who) && (who.nick || who.name) !== m.by))) el.append(h('span', { class: 'via', text: 'via ' + m.by }));
     const tool = (icon, label, run, extra = '') =>
       h('button', { type: 'button', class: 'icon-btn ' + extra, title: label, 'aria-label': label, text: icon, onclick: e => { e.stopPropagation(); run(); } });
     el.append(h('div', { class: 'tools' },
@@ -498,7 +515,7 @@ function emptyState() {
     hasCast
       ? h('p', { html: 'Type with someone’s brackets — like <code>k:hello</code> — or click a name in the cast to latch them.' })
       : h('p', { html: 'Import your cast from the sidebar: Tupperbox <code>tul!export</code> or PluralKit <code>pk;export</code> both work. Or add someone by hand.' }),
-    h('p', { class: 'muted small', text: 'Unbracketed text is posted as you. Everything stays in this browser.' }));
+    h('p', { class: 'muted small', text: 'Unbracketed text is posted as you. Everything stays ' + (local.on ? 'on this PC.' : 'in this browser.') }));
 }
 
 function renderStream({ scroll = 'keep', toId = null } = {}) {
@@ -531,22 +548,28 @@ function renderCast() {
   const writer = writerInfo();
   list.append(castItem({ info: writer, sub: 'unbracketed text', current: !state.latch, onPick: () => setLatch(null), onEdit: openSettings }));
 
-  const people = [...state.cast].sort(byName)
+  const everyone = [...state.cast].sort(byName)
     .filter(t => !q || `${t.name} ${t.nick || ''} ${bracketsLabel(t)}`.toLowerCase().includes(q));
+  const people = everyone.filter(t => !isModel(t)), models = everyone.filter(isModel);
   for (const t of people) {
     list.append(castItem({
       info: tupperInfo(t), sub: bracketsLabel(t), mono: true, current: state.latch === t.id,
       onPick: () => setLatch(state.latch === t.id ? null : t.id), onEdit: () => openTupperDialog(t.id),
     }));
   }
+  if (models.length) list.append(h('div', { class: 'list-head', text: 'Models, speaking for themselves' }));
+  for (const t of models) {
+    const edit = () => openTupperDialog(t.id);
+    list.append(castItem({ info: tupperInfo(t), sub: t.self ? 'itself' : 'made by ' + (t.ownerName || t.owner), title: 'Edit ' + t.name, onPick: edit, onEdit: edit }));
+  }
   if (!state.cast.length) list.append(h('p', { class: 'muted small', text: 'No cast yet. Import a Tupperbox or PluralKit export, or add someone by hand.' }));
-  else if (!people.length) list.append(h('p', { class: 'muted small', text: 'Nobody matches that filter.' }));
+  else if (!everyone.length) list.append(h('p', { class: 'muted small', text: 'Nobody matches that filter.' }));
 }
 
-function castItem({ info, sub, mono, current, onPick, onEdit }) {
+function castItem({ info, sub, mono, current, title, onPick, onEdit }) {
   return h('div', {
     class: 'item' + (current ? ' current' : ''), role: 'button', tabindex: '0',
-    title: current ? 'Speaking as ' + info.name : 'Click to speak as ' + info.name,
+    title: title || (current ? 'Speaking as ' + info.name : 'Click to speak as ' + info.name),
     onclick: onPick,
     onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(); } },
   },
@@ -619,6 +642,7 @@ function renderAll() {
   renderStories();
   renderStream({ scroll: 'bottom' });
   updateSpeakerBar();
+  renderGuests();
   updateEnterHint();
 }
 
@@ -645,6 +669,7 @@ function send() {
     touchStory();
     renderStream(at >= 0 ? { toId: msg.id } : { scroll: 'bottom' });
     renderStories();
+    inviteReplies(story().id);
   } else {
     persist();
   }
@@ -666,10 +691,10 @@ function buildEditor(m) {
   const sel = h('select', { class: 'field small', 'aria-label': 'Speaker' },
     h('option', { value: WRITER, text: writerInfo().name + ' (you)' }),
     m.speaker && !tupperById(m.speaker) && h('option', { value: m.speaker, text: (m.speakerName || 'Unknown') + ' (removed)' }),
-    [...state.cast].sort(byName).map(t => h('option', { value: t.id, text: tupperInfo(t).name })));
+    [...state.cast].sort(byName).filter(t => !isModel(t) || t.id === m.speaker).map(t => h('option', { value: t.id, text: tupperInfo(t).name })));
   sel.value = m.speaker || WRITER;
 
-  const done = () => { ui.editingId = null; renderStream(); $('input').focus(); };
+  const done = () => { ui.editingId = null; renderStream(); $('input').focus(); localSync(); };
   const save = () => {
     const text = ta.value.trim();
     if (!text) { ui.editingId = null; deleteMsg(m.id); return; }
@@ -678,6 +703,8 @@ function buildEditor(m) {
     if (speaker !== m.speaker) {
       m.speaker = speaker;
       m.speakerName = speaker ? tupperById(speaker).name : null;
+      delete m.owner; // it's no longer the model's line
+      delete m.by;
     }
     touchStory();
     done();
@@ -707,7 +734,7 @@ function moveMsg(id, delta) {
 }
 
 function deleteMsg(id) {
-  const msgs = story().messages;
+  const storyId = story().id, msgs = story().messages;
   const i = msgs.findIndex(m => m.id === id);
   if (i < 0) return;
   const [removed] = msgs.splice(i, 1);
@@ -718,7 +745,16 @@ function deleteMsg(id) {
   renderStream();
   renderStories();
   updateSpeakerBar();
-  toast('Message deleted.', { label: 'Undo', run: () => { msgs.splice(i, 0, removed); touchStory(); renderStream({ toId: removed.id }); renderStories(); } });
+  toast('Message deleted.', { label: 'Undo', run: () => {
+    // Look the story up again: a sync may have replaced it since.
+    const st = state.stories.find(s => s.id === storyId);
+    if (!st || st.messages.some(m => m.id === id)) return;
+    st.messages.splice(i, 0, removed);
+    st.updated = Date.now();
+    persist();
+    renderStream({ toId: removed.id });
+    renderStories();
+  } });
 }
 
 function setInsertAfter(id) {
@@ -753,6 +789,7 @@ function openStory(id) {
   renderStories();
   renderStream({ scroll: 'bottom' });
   updateSpeakerBar();
+  renderGuests();
   document.documentElement.classList.remove('sidebar-open');
 }
 function createStory() {
@@ -870,7 +907,9 @@ function deleteTupper() {
 // ---------------------------------------------------------------------------
 // Settings dialog
 // ---------------------------------------------------------------------------
-const BOOL_SETTINGS = ['showTimestamps', 'showTags', 'colorNames', 'groupMessages', 'autoLatch', 'imageProxy'];
+const BOOL_SETTINGS = ['showTimestamps', 'showTags', 'colorNames', 'groupMessages', 'autoLatch', 'imageProxy', 'modelsMayWait', 'modelsMayStart'];
+
+const KEY_FIELDS = ['openrouter', 'openai', 'anthropic'];
 
 function openSettings() {
   const f = $('settingsForm'), s = state.settings;
@@ -880,6 +919,9 @@ function openSettings() {
   f.writerSide.value = s.writerSide;
   f.enterKey.value = s.enterKey;
   for (const k of BOOL_SETTINGS) f[k].checked = !!s[k];
+  f.modelTurnLimit.value = s.modelTurnLimit;
+  const keys = loadKeys();
+  for (const k of KEY_FIELDS) $('key-' + k).value = keys[k] || '';
   $('settingsDialog').showModal();
 }
 
@@ -892,6 +934,8 @@ function readSettingsForm() {
   s.enterKey = f.enterKey.value;
   updateEnterHint();
   for (const k of BOOL_SETTINGS) s[k] = f[k].checked;
+  s.modelTurnLimit = Math.min(Math.max(Math.round(Number(f.modelTurnLimit.value)) || 6, 1), 50);
+  saveKeys(Object.fromEntries(KEY_FIELDS.map(k => [k, $('key-' + k).value.trim()])));
   if (JSON.stringify(s) !== before) touchSettings(); else persist();
   applyTheme();
   renderCast();
@@ -958,8 +1002,8 @@ const EXPORTS = {
     note: 'Give this to someone else with Tulpa Chat: it brings the speakers along.',
     build(st) {
       const ids = new Set(st.messages.map(m => m.speaker).filter(Boolean));
-      const cast = state.cast.filter(t => ids.has(t.id)).map(({ id, src, name, nick, tag, brackets, avatar, avatarUpload, color, side }) =>
-        ({ id, src, name, nick, tag, brackets, avatar: avatarUpload || avatar, color, side }));
+      const cast = state.cast.filter(t => ids.has(t.id)).map(({ id, src, name, nick, tag, brackets, avatar, avatarUpload, color, side, owner, ownerName, self }) =>
+        ({ id, src, name, nick, tag, brackets, avatar: avatarUpload || avatar, color, side, owner, ownerName, self }));
       return JSON.stringify({ app: 'tulpachat', kind: 'story', v: 1, story: { title: st.title, messages: st.messages }, cast }, null, 2);
     },
   },
@@ -1088,7 +1132,7 @@ async function capturePng(mode) {
   try {
     toast('Rendering…');
     await inlineImages(inner);
-    if (!window.html2canvas) await loadScript(HTML2CANVAS_URL);
+    if (!window.html2canvas) await loadScript(HTML2CANVAS_URL, HTML2CANVAS_SRI);
     const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
     const canvas = await window.html2canvas(inner, { backgroundColor: bg || null, scale: Math.max(2, window.devicePixelRatio || 1), logging: false });
     const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
@@ -1151,16 +1195,18 @@ function mergeStates(local, remoteRaw) {
   const castById = new Map();
   for (const t of [...(remote.cast || []), ...local.cast]) {
     const cur = castById.get(t.id);
-    castById.set(t.id, cur ? newerOf(cur, t) : t);
+    // People stay people, whichever copy is newer.
+    const mixed = cur && (cur.owner || '') !== (t.owner || '');
+    castById.set(t.id, !cur ? t : mixed ? (cur.owner ? t : cur) : newerOf(cur, t));
   }
   const bySrc = new Map(), rename = new Map(), cast = [];
   for (const t of castById.values()) {
     if (isGone(deleted.cast[t.src || t.id], t)) continue;
-    const twin = t.src && bySrc.get(t.src);
-    if (!twin) { if (t.src) bySrc.set(t.src, t); cast.push(t); continue; }
+    const src = t.src && `${t.src} ${t.owner || ''}`, twin = src && bySrc.get(src);
+    if (!twin) { if (src) bySrc.set(src, t); cast.push(t); continue; }
     const keep = newerOf(twin, t), drop = keep === t ? twin : t;
     rename.set(drop.id, keep.id);
-    if (keep !== twin) { cast[cast.indexOf(twin)] = keep; bySrc.set(t.src, keep); }
+    if (keep !== twin) { cast[cast.indexOf(twin)] = keep; bySrc.set(src, keep); }
   }
 
   // Stories: newest wins per id; a pristine starter story gives way to real ones.
@@ -1362,6 +1408,507 @@ function renderAccount() {
 }
 
 // ---------------------------------------------------------------------------
+// Local mode: when this page is served by local/server.mjs, a file on this PC
+// holds the data and models can join in. The page sends only what changed and
+// lays its unsent edits over whatever comes back.
+// ---------------------------------------------------------------------------
+const LOCAL_UI = 'tulpachat:local-ui';           // which story is open, who is latched
+const LOCAL_PENDING = 'tulpachat:pending:';      // edits the server hasn't confirmed: one key per tab and batch
+const LOCAL_REJECTED = 'tulpachat:rejected:';    // edits that could not be applied, kept for downloading
+const local = {
+  on: false, sync: null, base: null, seq: 0, lastEvent: 0, stale: false,
+  sending: null, held: null, later: null, busy: false, timer: 0, gen: '', unsafe: false, tab: uid(), n: 0, lost: [],
+};
+
+async function localRequest(method, url, body) {
+  const text = body && JSON.stringify(body);
+  const res = await fetch('/api/' + url, {
+    method, body: text, cache: 'no-store', headers: text ? { 'Content-Type': 'application/json' } : {},
+    keepalive: !!text && text.length < 15000, // lets the last edit finish as the tab closes
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error || `The local server answered ${res.status}.`), { status: res.status });
+  return data;
+}
+
+function localBanner(text) {
+  $('localBanner').textContent = text || '';
+  $('localBanner').hidden = !text;
+}
+
+// Returns false on the hosted site or a plain static server.
+async function localStart() {
+  const res = await fetch('/api/state', { cache: 'no-store' });
+  if (res.headers.get('X-Tulpachat-Local') !== '1') return false;
+  let data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  local.sync = await import('./local/sync.mjs');
+
+  // Edits a closed tab never got through. The server skips any it already has.
+  // A tab that is still open looks after its own.
+  if (navigator.locks) navigator.locks.request('tulpachat:tab:' + local.tab, () => new Promise(() => {}));
+  const open = navigator.locks ? new Set(((await navigator.locks.query()).held || []).map(l => l.name)) : new Set();
+  const waiting = Object.keys(localStorage).filter(k => k.startsWith(LOCAL_PENDING))
+    .map(key => ({ key, batch: JSON.parse(localStorage.getItem(key)) }))
+    .filter(({ key }) => !open.has('tulpachat:tab:' + key.slice(LOCAL_PENDING.length).split(':')[0]))
+    .sort((a, b) => a.batch.at - b.batch.at);
+  for (const { key, batch } of waiting) {
+    try { data = await localRequest('POST', 'changes', { batch: batch.id, ops: batch.ops, gen: batch.gen, tab: key.slice(LOCAL_PENDING.length).split(':')[0], n: batch.n, late: true }); } catch (err) {
+      if (!err.status || err.status >= 500) throw err; // the server's trouble, not theirs: they stay for next time
+      if (!localReject(batch)) continue; // this is the only copy left
+    }
+    if (data.refused && data.refused.length) localReject({ ...batch, id: batch.id + 'r', ops: data.refused });
+    localStorage.removeItem(key);
+  }
+
+  let view = {};
+  try { view = JSON.parse(localStorage.getItem(LOCAL_UI)) || {}; } catch { /* first visit */ }
+  local.on = true;
+  local.seq = local.lastEvent = data.seq;
+  local.gen = data.gen;
+  local.base = normaliseState(structuredClone(data.state));
+  state = normaliseState({ ...structuredClone(data.state), ...view });
+  document.documentElement.classList.add('local');
+  localListen();
+  return true;
+}
+
+function localListen() {
+  const events = new EventSource('/api/events');
+  events.onopen = () => { localBanner(''); localSync(); };
+  events.onmessage = e => {
+    local.lastEvent = Number(e.data);
+    if (local.lastEvent !== local.seq) { local.stale = true; localSync(); }
+  };
+  events.onerror = () => {
+    localOffline();
+    if (events.readyState === EventSource.CLOSED) setTimeout(localListen, 3000);
+  };
+}
+// Returns false if there was only room for it in this tab's memory.
+function localReject(batch) {
+  const { id, ops } = batch;
+  try { localStorage.setItem(LOCAL_REJECTED + id, JSON.stringify({ id, ops })); return true; } catch { local.lost.push({ id, ops }); return false; }
+}
+// A backup was restored elsewhere. Set aside everything not yet saved, the
+// edits being sent and any made since, before taking on the restored copy.
+function localSetAside() {
+  stopTalk();
+  const since = localUnsent();
+  if (local.sending) localReject(local.sending);
+  if (since) localReject(since);
+  localOfferRejected();
+}
+// Edits that couldn't be applied: say so until they've been downloaded.
+function localOfferRejected() {
+  const keys = Object.keys(localStorage).filter(k => k.startsWith(LOCAL_REJECTED));
+  $('rejectedBar').hidden = !keys.length && !local.lost.length;
+  $('rejectedSave').onclick = () => {
+    download(JSON.stringify([...keys.map(k => JSON.parse(localStorage.getItem(k))), ...local.lost], null, 2), 'tulpachat-unsaved-changes.json', 'application/json');
+    for (const k of keys) localStorage.removeItem(k);
+    local.lost = [];
+    $('rejectedBar').hidden = true;
+  };
+}
+function localTrouble(problem) {
+  localBanner(problem + (local.unsafe
+    ? ' This browser has no room to keep your changes either. Leave this tab open until they’re saved, or download a backup from Settings now.'
+    : ' You can keep writing: your changes are kept in this browser until they can be saved.'));
+}
+const localOffline = () => localTrouble('The local server isn’t running.');
+
+// Edits made since the last copy the server confirmed.
+function localUnsent() {
+  const from = local.sending ? local.sending.snapshot : local.held ? local.held.snapshot : local.base;
+  const ops = local.sync.diffStates(from, state);
+  if (!ops.length) return null;
+  const key = JSON.stringify(ops); // different edits must never share an id
+  if (!local.later || local.later.key !== key) local.later = { key, id: uid(), n: ++local.n };
+  return { id: local.later.id, n: local.later.n, ops };
+}
+function localRemember() {
+  const mine = LOCAL_PENDING + local.tab + ':';
+  const batches = [local.sending, localUnsent()].filter(Boolean);
+  const keep = new Set([...batches, ...local.lost].map(b => mine + b.id));
+  local.unsafe = false;
+  try {
+    localStorage.setItem(LOCAL_UI, JSON.stringify({ activeStoryId: state.activeStoryId, latch: state.latch }));
+    batches.forEach(({ id, n, ops }, i) => {
+      if (!localStorage.getItem(mine + id)) localStorage.setItem(mine + id, JSON.stringify({ id, n, ops, gen: local.gen, at: Date.now() + i }));
+    });
+  } catch { local.unsafe = batches.length > 0; }
+  try {
+    // Older copies go only once the newer one is safely in place.
+    if (!local.unsafe) for (const k of Object.keys(localStorage)) if (k.startsWith(mine) && !keep.has(k)) localStorage.removeItem(k);
+  } catch { /* storage blocked */ }
+}
+
+async function localSync() {
+  // Don't redraw underneath someone who is mid-edit.
+  if (!local.on || local.busy || ui.editingId) return;
+  clearTimeout(local.timer);
+  local.busy = true;
+  try {
+    for (;;) {
+      if (local.held) {
+        const { data, snapshot } = local.held;
+        local.held = null;
+        localAdopt(data, snapshot);
+      }
+      if (!local.sending) {
+        const batch = localUnsent();
+        if (batch) local.sending = { ...batch, snapshot: structuredClone(state) };
+      }
+      localRemember();
+      let data, snapshot = local.base;
+      if (local.sending) {
+        try { data = await localRequest('POST', 'changes', { batch: local.sending.id, ops: local.sending.ops, gen: local.gen, tab: local.tab, n: local.sending.n }); } catch (err) {
+          if (err.status !== 409) throw err;
+          data = await localRequest('GET', 'state');
+          localSetAside();
+          local.sending.snapshot = structuredClone(state);
+        }
+        snapshot = local.sending.snapshot;
+        local.gen = data.gen;
+        local.sending = local.later = null;
+        if (data.kept && data.kept.length) toast(`Someone spoke in “${data.kept[0]}” just before you deleted it, so it was kept.`);
+        if (data.refused && data.refused.length) {
+          localReject({ id: uid(), ops: data.refused });
+          localOfferRejected();
+          toast('That line had just been deleted or given to someone else, so your edit wasn’t applied. You can download it.');
+        } else if (data.clashes) toast('A model had just changed that line too. What you saved was kept; theirs is in Model activity.');
+      } else if (local.stale) {
+        local.stale = false;
+        data = await localRequest('GET', 'state');
+        if (data.gen !== local.gen) { localSetAside(); local.gen = data.gen; snapshot = structuredClone(state); }
+      } else break;
+      local.seq = data.seq;
+      local.stale = local.lastEvent > data.seq;
+      local.held = { data, snapshot };
+      if (ui.editingId) { localRemember(); break; }
+    }
+    localBanner('');
+  } catch (err) {
+    if (err.status) localTrouble(`Not saved: ${err.message}`); else localOffline();
+    if (!local.sending) local.stale = true;
+    local.timer = setTimeout(localSync, err.status ? 15000 : 3000);
+  } finally {
+    local.busy = false;
+  }
+}
+
+function localVisible() {
+  return JSON.stringify([state.stories, state.cast, state.groups, state.settings, state.activeStoryId], (k, v) => (k === 'rev' || k === 'updated' ? undefined : v));
+}
+function localAdopt(data, snapshot) {
+  const before = localVisible();
+  const mine = local.sync.diffStates(snapshot, state);
+  const next = local.sync.applyOps(structuredClone(data.state), mine);
+  if (!next.stories.length) next.stories = state.stories.filter(st => st.pristine);
+  local.base = normaliseState(structuredClone(data.state));
+  state = normaliseState({ ...next, activeStoryId: state.activeStoryId, latch: state.latch });
+  if (localVisible() !== before) localRedraw();
+}
+function localRedraw() {
+  const ids = new Set(story().messages.map(m => m.id));
+  if (!ids.has(ui.insertAfterId)) ui.insertAfterId = null;
+  for (const id of ui.selection) if (!ids.has(id)) ui.selection.delete(id);
+  if (!tupperById(state.latch)) state.latch = null;
+  applyTheme();
+  renderHeader();
+  renderCast();
+  renderStories();
+  renderStream();
+  updateSpeakerBar();
+  renderGuests();
+}
+
+// Restore a backup or wipe. The server backs up its file first.
+async function localReplace(next) {
+  stopTalk();
+  while (local.busy) await new Promise(r => setTimeout(r, 50));
+  local.busy = true;
+  try {
+    const data = await localRequest('PUT', 'state', { state: { ...syncable(next), stories: next.stories.filter(st => !st.pristine) } });
+    local.sending = local.held = local.later = null;
+    local.gen = data.gen;
+    local.seq = data.seq;
+    local.base = normaliseState(structuredClone(data.state));
+    state = normaliseState({ ...structuredClone(data.state), activeStoryId: next.activeStoryId });
+    localRemember();
+  } finally {
+    local.busy = false;
+  }
+}
+
+const CHANGE_LABELS = { 'msg.add': 'said', 'msg.edit': 'edited', 'msg.delete': 'deleted', 'msg.move': 'moved' };
+async function openChanges() {
+  if (!$('changesDialog').open) $('changesDialog').showModal();
+  const list = $('changesList');
+  let changes;
+  try { ({ changes } = await localRequest('GET', 'history?who=models&limit=100')); } catch (err) {
+    list.replaceChildren(h('p', { class: 'muted small', text: err.status ? err.message : 'The local server isn’t running.' }));
+    return;
+  }
+  const undo = async c => {
+    flush();
+    try { await localRequest('POST', `history/${encodeURIComponent(c.hid)}/revert`, {}); } catch (err) { toast(err.message); }
+    openChanges();
+  };
+  list.replaceChildren(...changes.map(c => {
+    const label = c.reverts ? 'undid a change' : CHANGE_LABELS[c.kind] || (c.before ? 'updated a participant' : 'joined');
+    const now = c.after && (c.after.text || c.after.name), was = c.before && (c.before.text || c.before.name);
+    return h('div', { class: 'change' },
+      h('div', { class: 'change-head' }, h('b', { text: c.by }), ` ${label}`, c.title ? ` in “${c.title}”` : '', h('span', { class: 'muted small spacer', text: fmtTime(c.at) }),
+        c.reverted ? h('span', { class: 'muted small', text: 'undone' })
+          : CHANGE_LABELS[c.kind] && !c.reverts && h('button', { type: 'button', class: 'btn', text: 'Undo', onclick: () => undo(c) })),
+      was && was !== now && h('div', { class: 'change-was', text: was }),
+      now && h('div', { class: 'change-now', text: now }));
+  }));
+  if (!changes.length) list.append(h('p', { class: 'muted small', text: 'No model has joined in yet.' }));
+}
+
+// ---------------------------------------------------------------------------
+// Models added from here. Each conversation keeps its own list (story.guests);
+// models.mjs knows how to reach them. Keys stay in this browser: never in a
+// backup, an export or an account.
+// ---------------------------------------------------------------------------
+const KEYS_STORE = 'tulpachat:keys';
+const talk = { lib: null, queue: [], now: null, stop: null, timer: 0 };
+
+async function modelsLib() {
+  if (!talk.lib) talk.lib = await import('./models.mjs');
+  return talk.lib;
+}
+function loadKeys() { try { return JSON.parse(localStorage.getItem(KEYS_STORE)) || {}; } catch { return {}; } }
+function saveKeys(keys) {
+  try {
+    if (Object.values(keys).some(Boolean)) localStorage.setItem(KEYS_STORE, JSON.stringify(keys)); else localStorage.removeItem(KEYS_STORE);
+  } catch { toast('Couldn’t store the key: browser storage is full or blocked.'); }
+}
+const storyById = id => state.stories.find(s => s.id === id);
+const isModelLine = m => { const t = tupperById(m.speaker); return t ? isModel(t) : !!(m.speaker && m.owner); };
+const turnLimit = () => Number(state.settings.modelTurnLimit) || 6;
+function modelsInARow(st) {
+  let n = 0;
+  for (let i = st.messages.length - 1; i >= 0 && isModelLine(st.messages[i]); i--) n++;
+  return n;
+}
+
+function renderGuests() {
+  const st = story(), guests = st.guests || [];
+  // Syncing replaces these objects, so each button finds the current ones.
+  const change = (g, fn) => () => {
+    const now = storyById(st.id), guest = now && (now.guests || []).find(x => x.id === g.id);
+    if (guest) { fn(guest, now); now.updated = Date.now(); persist(); }
+    renderGuests();
+  };
+  $('guestBar').replaceChildren(...guests.map(g => {
+    const mine = x => x && x.guest.id === g.id && x.storyId === st.id;
+    const writing = mine(talk.now), waiting = talk.queue.some(mine);
+    return h('span', { class: 'chip guest' + (writing ? ' writing' : '') },
+      h('button', { type: 'button', class: 'guest-ask', title: `Ask ${g.name} to speak`, disabled: writing || waiting, onclick: () => askGuest(g, st.id) },
+        h('b', { text: g.name }), writing ? ' is writing…' : waiting ? ' is next' : ''),
+      writing
+        ? h('button', { type: 'button', class: 'icon-btn', text: '■', title: 'Stop', 'aria-label': `Stop ${g.name}`, onclick: () => stopTalk() })
+        : h('button', {
+          type: 'button', class: 'icon-btn' + (g.auto ? ' on' : ''), text: '↻', 'aria-pressed': String(!!g.auto),
+          title: g.auto ? 'Answers when someone speaks. Click to answer only when asked.' : 'Answers only when asked. Click to answer when someone speaks.',
+          'aria-label': `${g.name} answers by itself`, onclick: change(g, x => { x.auto = !x.auto; }),
+        }),
+      h('button', {
+        type: 'button', class: 'icon-btn', text: '✕', title: `Remove ${g.name} from this conversation`, 'aria-label': `Remove ${g.name}`,
+        onclick: change(g, (x, now) => { if (mine(talk.now)) stopTalk(); talk.queue = talk.queue.filter(j => !mine(j)); now.guests = now.guests.filter(y => y.id !== x.id); }),
+      }));
+  }), h('button', { type: 'button', class: 'linkish small', text: '＋ Add a model', onclick: openGuestDialog }));
+}
+
+// auto: nobody asked for this turn, so it must still be wanted, and within the
+// limit, when it comes round.
+function askGuest(guest, storyId, auto = false) {
+  if (talk.queue.some(x => x.guest.id === guest.id && x.storyId === storyId)) return;
+  talk.queue.push({ guest, storyId, auto });
+  runTalk();
+}
+function stopTalk() {
+  clearTimeout(talk.timer);
+  talk.queue = [];
+  if (talk.stop) talk.stop.abort();
+  renderGuests();
+}
+// Someone here spoke. Give them a moment to finish, then let the models that
+// answer by themselves have a turn.
+function inviteReplies(storyId) {
+  clearTimeout(talk.timer);
+  const st = storyById(storyId);
+  if (!st || !(st.guests || []).some(g => g.auto)) return;
+  talk.timer = setTimeout(() => {
+    const now = storyById(storyId);
+    for (const g of (now && now.guests) || []) if (g.auto) askGuest(g, storyId, true);
+  }, 3000);
+}
+
+async function runTalk() {
+  if (talk.now) { renderGuests(); return; }
+  while (talk.queue.length) {
+    const job = talk.queue.shift(), st = storyById(job.storyId);
+    const guest = st && (st.guests || []).find(g => g.id === job.guest.id);
+    if (!guest || (job.auto && (!guest.auto || modelsInARow(st) >= turnLimit()))) continue;
+    talk.now = job;
+    const { signal } = talk.stop = new AbortController();
+    renderGuests();
+    try {
+      const lib = await modelsLib();
+      const key = guest.owner || lib.ownerKey(guest.name);
+      const people = new Map();
+      const person = (name, kind, yours) => people.set(kind + name, { name, kind, yours });
+      const messages = st.messages.map(m => {
+        const t = tupperById(m.speaker);
+        const from = !m.speaker ? writerInfo().name : t ? t.nick || t.name : m.speakerName || 'Unknown';
+        const kind = !m.speaker ? 'writer' : isModelLine(m) ? 'model' : 'tulpa', yours = kind === 'model' && (t ? t.owner : m.owner) === key;
+        person(from, kind, yours);
+        return { from, kind, yours, edited: yours && m.editedBy === 'you', text: m.text };
+      });
+      person(guest.name, 'model', true);
+      const source = lib.SOURCES[guest.source];
+      const prompt = lib.buildPrompt({ name: guest.name, title: st.title, people: [...people.values()], messages, room: source.room });
+      const text = await lib.ask(guest, prompt, { key: loadKeys()[source.key], signal });
+      // Stopped, removed, or replaced by a backup while it was thinking.
+      const now = storyById(job.storyId);
+      if (signal.aborted || !now || !(now.guests || []).some(g => g.id === guest.id)) { talk.now = null; continue; }
+      const said = await postReply(lib, guest, job.storyId, lib.parseReply(text, guest.name));
+      const after = storyById(job.storyId);
+      if (!said) toast(`${guest.name} is listening, and didn’t add anything.`);
+      else if (after && modelsInARow(after) < turnLimit()) {
+        // Models that answer by themselves may answer each other too, up to the limit.
+        for (const g of after.guests || []) if (g.auto && g.id !== guest.id && !talk.queue.some(x => x.guest.id === g.id)) talk.queue.push({ guest: g, storyId: job.storyId, auto: true });
+      }
+    } catch (err) {
+      if (!signal.aborted) toast(`${guest.name} couldn’t answer: ${err.message}`);
+    }
+    talk.now = null;
+  }
+  renderGuests();
+}
+
+// Posts what a model said, as itself or as a participant of its own. Anything
+// it tried to say as someone else is left out. Returns how much was posted.
+async function postReply(lib, guest, storyId, parts) {
+  const key = guest.owner || lib.ownerKey(guest.name);
+  let said = 0;
+  for (const part of parts) {
+    const st = storyById(storyId);
+    if (!st) return said;
+    const mine = state.cast.filter(t => t.owner === key);
+    let who = part.as ? mine.find(t => lib.fold(t.name) === lib.fold(part.as) || lib.fold(t.nick) === lib.fold(part.as)) : mine.find(t => t.self);
+    if (!who) {
+      const name = part.as || guest.name;
+      if (lib.nameTaken(state, name, key)) { toast(`${guest.name} tried to speak as ${name}, so that part was left out.`); continue; }
+      who = lib.makeParticipant(uid(), name, guest.name, { self: !part.as });
+      state.cast.push(who);
+    }
+    st.messages.push({ id: uid(), speaker: who.id, speakerName: who.name, text: part.text, ts: Date.now(), owner: key, by: guest.name });
+    st.updated = Date.now();
+    delete st.pristine;
+    said++;
+  }
+  if (said) {
+    flush();
+    renderCast();
+    renderStories();
+    if (storyId === state.activeStoryId && !ui.editingId) renderStream();
+  }
+  return said;
+}
+
+// --- adding one ---
+let guestModels = [];
+async function openGuestDialog() {
+  const f = $('guestForm');
+  let lib;
+  try { lib = await modelsLib(); } catch { toast('Adding models needs the page to be opened from a web address, not a file.'); return; }
+  let installed = {};
+  if (local.on) { try { ({ installed } = await localRequest('GET', 'sources')); } catch { /* offered once the server is back */ } }
+  const usable = Object.entries(lib.SOURCES).filter(([id, s]) => !s.local || installed[id]);
+  const before = f.source.value;
+  f.source.replaceChildren(...usable.map(([id, s]) => h('option', { value: id, text: s.label })));
+  if (usable.some(([id]) => id === before)) f.source.value = before;
+  f.auto.checked = false;
+  $('guestDialog').showModal();
+  loadGuestModels();
+}
+function fillSelect(sel, values, any) {
+  const keep = sel.value;
+  sel.replaceChildren(h('option', { value: '', text: any }), ...values.map(v => h('option', { value: v, text: v })));
+  sel.value = values.includes(keep) ? keep : '';
+  sel.closest('.row').hidden = values.length < 2;
+}
+async function loadGuestModels() {
+  const f = $('guestForm'), source = f.source.value, lib = talk.lib, info = lib.SOURCES[source];
+  const say = t => { $('guestMsg').textContent = t || info.note || ''; };
+  guestModels = [];
+  filterGuestModels();
+  const key = loadKeys()[info.key];
+  if (info.key && !key && source !== 'openrouter') { say('Add your API key in Settings → Models first.'); return; }
+  say('Loading models…');
+  try {
+    const list = await lib.listModels(source, key);
+    if (f.source.value !== source) return; // changed while loading
+    guestModels = list;
+    say(info.key && !key ? 'Add your API key in Settings → Models before asking it to speak.' : list.length ? '' : 'No models were found there.');
+  } catch (err) { if (f.source.value === source) say(err.message); }
+  filterGuestModels();
+}
+function filterGuestModels() {
+  const f = $('guestForm');
+  const uniq = list => [...new Set(list)].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  fillSelect(f.provider, uniq(guestModels.map(m => m.provider)), 'Any provider');
+  const some = guestModels.filter(m => !f.provider.value || m.provider === f.provider.value);
+  fillSelect(f.family, uniq(some.map(m => m.family)), 'Any family');
+  const shown = some.filter(m => !f.family.value || m.family === f.family.value);
+  const keep = f.model.value;
+  f.model.replaceChildren(...shown.map(m => h('option', { value: m.id, text: m.provider && !f.provider.value ? `${m.provider}: ${m.name}` : m.name })), h('option', { value: '__other', text: 'Another model, by its id…' }));
+  if (shown.some(m => m.id === keep)) f.model.value = keep;
+  suggestGuestName();
+}
+function suggestGuestName() {
+  const f = $('guestForm'), m = guestModels.find(x => x.id === f.model.value);
+  $('guestOther').hidden = f.model.value !== '__other';
+  f.name.value = f.source.value === 'hermes' ? 'Hermes' : m ? m.name.replace(/\s*\([^)]*\)/g, '') : '';
+}
+function addGuest() {
+  const f = $('guestForm'), st = story(), lib = talk.lib;
+  const model = f.model.value === '__other' ? f.other.value.trim() : f.model.value, name = f.name.value.trim();
+  const say = t => { $('guestMsg').textContent = t; return false; };
+  if (f.model.value === '__other' && !model) return say('Type the model’s id.');
+  if (!lib.ownerKey(name)) return say('Give it the name it goes by.');
+  const owner = lib.ownerKey(name), via = `${f.source.value}/${model}`;
+  let self = state.cast.find(t => t.self && t.owner === owner);
+  if (lib.nameTaken(state, name, owner, self && self.id)) return say(`${name} is already someone’s name here. Choose another.`);
+  if ((st.guests || []).some(g => (g.owner || lib.ownerKey(g.name)) === owner)) return say(`${name} is already in this conversation.`);
+  // Being the same someone as before is your decision, never an accident of names.
+  const known = self ? self.via !== via : state.cast.some(t => t.owner === owner) || state.stories.some(s => s.messages.some(m => m.owner === owner));
+  if (known && !confirm(`${(self && self.ownerName) || name} has been here before, from somewhere else or as another model. Continue as the same ${name}?\n\nCancel to give this one a different name.`)) return say('Give this one a different name.');
+  if (!self) { self = lib.makeParticipant(uid(), name, name, { self: true }); state.cast.push(self); }
+  if (self.via !== via) { self.via = via; self.updated = Date.now(); }
+  st.guests = [...(st.guests || []), { id: uid(), source: f.source.value, model, name: self.ownerName || name, owner, auto: f.auto.checked }];
+  touchStory();
+  renderCast();
+  renderGuests();
+  return true;
+}
+async function copyInvite() {
+  flush();
+  let text;
+  try {
+    for (let i = 0; i < 40 && (local.busy || localUnsent()); i++) await new Promise(r => setTimeout(r, 50));
+    ({ text } = await localRequest('GET', 'invite/' + encodeURIComponent(story().id)));
+  } catch (err) { toast(err.status === 404 ? 'Say something first, so there’s a conversation to join.' : 'The local server isn’t running.'); return; }
+  try { await navigator.clipboard.writeText(text); toast('Invitation copied. Paste it into Claude, Codex, Antigravity or any agent on this PC.'); }
+  catch { prompt('Copy this invitation:', text); }
+}
+
+// ---------------------------------------------------------------------------
 // Composer
 // ---------------------------------------------------------------------------
 // Enter sends on keyboards; on touch screens (by default) it's a new line
@@ -1489,13 +2036,22 @@ function wire() {
   $('backupBtn').addEventListener('click', () => download(backupData(), `tulpachat-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json'));
   $('restoreBtn').addEventListener('click', () => { $('settingsDialog').close(); $('importInput').click(); });
   $('wipeBtn').addEventListener('click', async () => {
-    const msg = cloud.user
+    const msg = local.on
+      ? 'Delete every story, speaker and setting? The local server keeps a copy in its backups folder, along with its history.'
+      : cloud.user
       ? 'Sign out and delete every story, speaker and setting in this browser? Your account keeps its copy.'
       : 'Delete every story, speaker and setting in this browser? Download a backup first if you might want them.';
     if (!confirm(msg)) return;
     if (cloud.user) await cloudSignOut();
-    store.clear();
-    state = normaliseState(null);
+    stopTalk();
+    saveKeys({});
+    for (const k of KEY_FIELDS) $('key-' + k).value = '';
+    if (local.on) {
+      try { await localReplace(normaliseState(null)); } catch (err) { toast(`Couldn’t delete: ${err.status ? err.message : 'the local server isn’t running.'}`); return; }
+    } else {
+      store.clear();
+      state = normaliseState(null);
+    }
     resetUi();
     flush();
     $('settingsDialog').close();
@@ -1570,6 +2126,21 @@ function wire() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') cloudSync(); });
   setInterval(() => { if (document.visibilityState === 'visible' && !cloud.busy) cloudSync(); }, 60000);
 
+  // Models
+  const gf = $('guestForm');
+  gf.source.addEventListener('change', () => { gf.provider.value = gf.family.value = ''; loadGuestModels(); });
+  gf.provider.addEventListener('change', () => { gf.family.value = ''; filterGuestModels(); });
+  gf.family.addEventListener('change', filterGuestModels);
+  gf.model.addEventListener('change', suggestGuestName);
+  gf.addEventListener('submit', e => { e.preventDefault(); if (addGuest()) $('guestDialog').close(); });
+  $('guestCancel').addEventListener('click', () => $('guestDialog').close());
+  $('inviteBtn').addEventListener('click', copyInvite);
+
+  // Local mode
+  window.addEventListener('beforeunload', e => { if (local.unsafe || local.lost.length) e.preventDefault(); });
+  $('changesBtn').addEventListener('click', openChanges);
+  $('changesClose').addEventListener('click', () => $('changesDialog').close());
+
   // Export dialog
   $('exportFormat').replaceChildren(...Object.entries(EXPORTS).map(([id, x]) => h('option', { value: id, text: x.label })));
   $('exportFormat').addEventListener('change', refreshExport);
@@ -1595,9 +2166,19 @@ function wire() {
   });
 }
 
-wire();
-renderAll();
-$('input').focus();
-cloudStart();
+async function boot() {
+  let isLocal = false;
+  if (location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
+    try { isLocal = await localStart(); } catch (err) {
+      localBanner(`Couldn’t open your data: ${err.message} Nothing was changed. Reload once it’s fixed.`);
+      return;
+    }
+  }
+  wire();
+  renderAll();
+  $('input').focus();
+  if (isLocal) localOfferRejected(); else cloudStart();
+}
+boot();
 
 })();
