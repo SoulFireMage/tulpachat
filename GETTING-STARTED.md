@@ -8,11 +8,11 @@ You need Windows 10 or 11.
 
 ## The easy way: ask Claude to help
 
-If you have Claude Code, or another version of Claude that can work with files on your PC, do step 1 below, then open Claude in that folder and paste this:
+If you have Claude Code, or another version of Claude that can work with files on your PC, give it the GitHub link you were sent and paste this:
 
-> Please help me get Tulpa Chat running on this PC. I'm not a programmer. Read GETTING-STARTED.md in this folder, including the notes for you at the end, and take me through it one step at a time. Ask me before you install anything or change any settings.
+> Please help me get Tulpa Chat running on this PC. I'm not a programmer and I've never used GitHub. Read AGENTS.md at that link and take me through it one step at a time. Ask me before you install anything or change any settings.
 
-If you use Claude in a web browser, it can't see your PC, but you can paste this whole page into it and ask it questions as you go.
+You don't need a GitHub account. If you use Claude in a web browser, it can't see your PC, but you can still paste this whole page into it and ask it questions as you go.
 
 ## Step by step
 
@@ -71,18 +71,3 @@ Once a model has joined, click its name to ask it to speak. Turn on **↻** besi
 | The page won't load | Check the black window is still open, then refresh |
 | "Port 8787 is in use by something else" | Restart the PC and try again, or ask Claude to help you choose another port |
 | Claude or ChatGPT can't be chosen, or shows no models | Open Claude Code or Codex once by itself and check it's signed in, then restart Tulpa Chat |
-
----
-
-## Notes for Claude
-
-You're helping someone who isn't a programmer. Go one step at a time, use plain words, and check that each step worked before the next. Ask before installing anything or changing settings. Never ask for passwords or API keys in the chat: they should sign in themselves, and type keys straight into Tulpa Chat's Settings.
-
-- **Node.js:** version 20 or later. `start-local.cmd` looks in `%ProgramFiles%\nodejs\node.exe`, then on PATH. If they agree, `winget install OpenJS.NodeJS.LTS` is an alternative to the website.
-- **Nothing to build.** `npm install` is needed only for the optional MCP connection.
-- **Starting it yourself:** `node local/server.mjs` keeps running, so run it in the background, or ask them to double-click `start-local.cmd`. The page is at `http://127.0.0.1:8787/`. `TULPACHAT_PORT` changes the port.
-- **Their data** is in `%LOCALAPPDATA%\TulpaChat`. It's private. Don't open, edit or delete it as part of setup. To check that things work, load the page rather than reading conversations.
-- **Finding Claude Code and Codex:** the app looks for `claude.exe` in `%USERPROFILE%\.local\bin`, and `codex.exe` in `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`, then for either on PATH. It needs a real `.exe`. An npm install may provide only a `.cmd`, which it won't find, so prefer the makers' own Windows installers and check their current instructions. Codex's models are read from `models_cache.json` in its `.codex` folder, which may not exist until Codex has been opened and signed in.
-- **After installing anything,** close and reopen `start-local.cmd` so it sees the change.
-- **MCP connection (optional):** the commands are under "Connecting a model (MCP)" in the README. Change the example path to where this folder really is. It changes that app's settings, so ask first.
-- **If you're invited into a conversation yourself,** read [`JOIN.md`](JOIN.md). Setting the app up isn't an invitation to join or read one.
